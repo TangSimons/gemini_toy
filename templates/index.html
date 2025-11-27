@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 手势交互粒子系统</title>
+    <link rel="icon" href="data:,">
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        
+        /* 摄像头预览 (左下角) */
+        #video-preview {
+            position: absolute; bottom: 20px; left: 20px;
+            width: 200px; height: 150px;
+            border-radius: 12px; border: 2px solid rgba(255,255,255,0.3);
+            transform: scaleX(-1); /* 镜像翻转 */
+            z-index: 2; object-fit: cover; opacity: 0.8;
+        }
+
+        /* 加载遮罩 */
+        #loader {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: #000; color: #00ffcc;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            z-index: 10; transition: opacity 0.5s;
+        }
+        .spinner {
+            width: 50px; height: 50px; border: 5px solid #333;
+            border-top: 5px solid #00ffcc; border-radius: 50%;
+            animation: spin 1s linear infinite; margin-bottom: 20px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+        /* 全屏按钮 */
+        #fs-btn {
+            position: absolute; top: 20px; right: 20px;
+            background: rgba(255, 255, 255, 0.1); color: white;
+            border: 1px solid rgba(255,255,255,0.3); padding: 8px 16px;
+            border-radius: 20px; cursor: pointer; z-index: 3;
+            backdrop-filter: blur(5px); transition: 0.3s;
+        }
+        #fs-btn:hover { background: rgba(255, 255, 255, 0.3); }
+
+        /* 提示文字 */
+        #instruction {
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+            color: rgba(255,255,255,0.7); font-size: 14px; z-index: 2;
+            text-align: center; pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loader">
+        <div class="spinner"></div>
+        <div>正在启动 AI 视觉引擎...<br>请允许摄像头权限</div>
+    </div>
+
+    <div id="instruction">🖐️ 举起双手：张开手臂扩散粒子，合拢手臂聚集粒子</div>
+    <button id="fs-btn">⛶ 全屏模式</button>
+    <video id="video-preview" playsinline></video>
+    <div id="canvas-container"></div>
+
+    <!-- MediaPipe Hands (Global) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.min.js"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import GUI from 'lil-gui';
+
+        // --- 1. Three.js 初始化 ---
+        const scene = new THREE.Scene();
+        // 添加一点迷雾增强景深感
+        scene.fog = new THREE.FogExp2(0x000000, 0.02);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 30;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 1.0;
+
+        // --- 2. 粒子系统核心逻辑 ---
+        const PARTICLE_COUNT = 15000;
+        const particlesGeometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(PARTICLE_COUNT * 3);
+        const targetPositions = new Float32Array(PARTICLE_COUNT * 3); // 存储目标形状的坐标
+        
+        // 初始化位置（随机分布）
+        for(let i=0; i<PARTICLE_COUNT * 3; i++) {
+            positions[i] = (Math.random() - 0.5) * 100;
+            targetPositions[i] = positions[i];
+        }
+
+        particlesGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        // 粒子材质
+        const material = new THREE.PointsMaterial({
+            color: 0x00ffff,
+            size: 0.15,
+            sizeAttenuation: true,
+            transparent: true,
+            opacity: 0.8,
+            blending: THREE.AdditiveBlending
+        });
+
+        const particleSystem = new THREE.Points(particlesGeometry, material);
+        scene.add(particleSystem);
+
+        // --- 3. 形状生成器 (数学模型) ---
+        const Shapes = {
+            // 爱心方程
+            heart: () => {
+                for (let i = 0; i < PARTICLE_COUNT; i++) {
+                    const t = Math.random() * Math.PI * 2;
+                    const u = Math.random() * Math.PI * 2; // 用于增加厚度
+                    // 基础 2D 爱心
+                    let x = 16 * Math.pow(Math.sin(t), 3);
+                    let y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                    let z = (Math.random() - 0.5) * 5; // 简单的厚度
+                    
+                    // 缩放适应屏幕
+                    const scale = 0.5;
+                    targetPositions[i*3] = x * scale;
+                    targetPositions[i*3+1] = y * scale;
+                    targetPositions[i*3+2] = z * scale;
+                }
+            },
+            // 土星 (球体 + 环)
+            saturn: () => {
+                for (let i = 0; i < PARTICLE_COUNT; i++) {
+                    const i3 = i * 3;
+                    if (i < PARTICLE_COUNT * 0.7) {
+                        // 球体
+                        const phi = Math.acos(-1 + (2 * i) / (PARTICLE_COUNT * 0.7));
+                        const theta = Math.sqrt((PARTICLE_COUNT * 0.7) * Math.PI) * phi;
+                        const r = 8;
+                        targetPositions[i3] = r * Math.cos(theta) * Math.sin(phi);
+                        targetPositions[i3+1] = r * Math.sin(theta) * Math.sin(phi);
+                        targetPositions[i3+2] = r * Math.cos(phi);
+                    } else {
+                        // 环
+                        const angle = Math.random() * Math.PI * 2;
+                        const r = 12 + Math.random() * 6;
+                        targetPositions[i3] = r * Math.cos(angle);
+                        targetPositions[i3+1] = (Math.random() - 0.5) * 0.5; // 扁平
+                        targetPositions[i3+2] = r * Math.sin(angle);
+                        
+                        // 旋转环
+                        const x = targetPositions[i3];
+                        const y = targetPositions[i3+1];
+                        const z = targetPositions[i3+2];
+                        // 绕X轴倾斜
+                        const tilt = 0.4;
+                        targetPositions[i3+1] = y * Math.cos(tilt) - z * Math.sin(tilt);
+                        targetPositions[i3+2] = y * Math.sin(tilt) + z * Math.cos(tilt);
+                    }
+                }
+            },
+            // 佛像抽象 (复杂扭结) - 代替外部模型加载
+            buddha: () => {
+                for (let i = 0; i < PARTICLE_COUNT; i++) {
+                    const t = Math.random() * Math.PI * 2; 
+                    const tub = (Math.random() - 0.5) * 2; 
+                    // Torus Knot 参数
+                    const p = 2, q = 3; 
+                    const r = 8 + 2 * Math.cos(q * t);
+                    
+                    targetPositions[i*3] = r * Math.cos(p * t);
+                    targetPositions[i*3+1] = r * Math.sin(p * t);
+                    targetPositions[i*3+2] = 2 * Math.sin(q * t) + tub; // 增加一些体积散布
+                }
+            },
+            // 烟花/爆炸
+            fireworks: () => {
+                 for (let i = 0; i < PARTICLE_COUNT; i++) {
+                    const r = Math.random() * 15;
+                    const theta = Math.random() * Math.PI * 2;
+                    const phi = Math.acos((Math.random() * 2) - 1);
+                    
+                    targetPositions[i*3] = r * Math.sin(phi) * Math.cos(theta);
+                    targetPositions[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+                    targetPositions[i*3+2] = r * Math.cos(phi);
+                 }
+            },
+             // 玫瑰花朵
+            flower: () => {
+                for(let i=0; i<PARTICLE_COUNT; i++) {
+                    const theta = Math.random() * Math.PI * 2;
+                    const rVar = Math.random(); 
+                    // 极坐标玫瑰线 r = cos(k * theta)
+                    const k = 4;
+                    const r = 10 * Math.sin(k * theta) * rVar;
+                    const z = (Math.random() - 0.5) * 2;
+
+                    targetPositions[i*3] = r * Math.cos(theta);
+                    targetPositions[i*3+1] = r * Math.sin(theta);
+                    targetPositions[i*3+2] = z + Math.sin(r)*2; // 让花瓣有点弯曲
+                }
+            }
+        };
+
+        // 默认形状
+        Shapes.heart();
+
+        // --- 4. 手势控制逻辑 ---
+        let handDistance = 0; // 0 (合拢) 到 1 (张开)
+        let smoothedDistance = 0.5; // 用于平滑动画
+
+        const videoElement = document.getElementById('video-preview');
+
+        function onResults(results) {
+            const hands = results.multiHandLandmarks;
+            
+            if (hands && hands.length === 2) {
+                // 如果检测到两只手，计算两手食指(索引8)之间的距离
+                const hand1 = hands[0][8];
+                const hand2 = hands[1][8];
+                
+                // 简单的欧几里得距离 (仅X/Y，Z作为辅助)
+                const dist = Math.sqrt(
+                    Math.pow(hand1.x - hand2.x, 2) + 
+                    Math.pow(hand1.y - hand2.y, 2)
+                );
+                
+                // 映射距离：通常屏幕内两手距离在 0.1 到 0.8 之间
+                // 将其映射到 0.0 - 2.0 的缩放倍率
+                handDistance = Math.max(0, Math.min((dist - 0.1) * 3, 2.5));
+                
+                // 动态调整 instruction
+                document.getElementById('instruction').innerText = "✨ 手势检测中：双手控制缩放";
+                document.getElementById('instruction').style.color = "#00ffcc";
+
+            } else if (hands && hands.length === 1) {
+                // 单手：计算大拇指(4)和食指(8)的距离 (捏合)
+                const p1 = hands[0][4];
+                const p2 = hands[0][8];
+                const dist = Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+                
+                // 捏合距离通常较小 (0.05 - 0.3)
+                handDistance = dist * 5; 
+                document.getElementById('instruction').innerText = "✨ 单手模式：捏合手指控制";
+            } else {
+                // 未检测到手，缓慢恢复默认
+                handDistance = 1.0; 
+                document.getElementById('instruction').innerText = "🖐️ 请举起双手";
+                document.getElementById('instruction').style.color = "rgba(255,255,255,0.7)";
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        hands.onResults(onResults);
+
+        // --- 修改开始：使用原生 API 替代 Camera Utils ---
+        
+        // 1. 视频配置
+        videoElement.muted = true;
+        videoElement.playsInline = true;
+
+        // 2. 手动检测循环
+        async function detectLoop() {
+            if (videoElement.readyState >= 2) { // 视频已就绪
+                await hands.send({image: videoElement});
+            }
+            requestAnimationFrame(detectLoop);
+        }
+
+        // 3. 启动摄像头函数
+        async function startCamera() {
+            // 检查浏览器支持
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                showCameraError("浏览器不支持摄像头，或未在安全环境(HTTPS/localhost)运行");
+                return;
+            }
+
+            try {
+                // 请求摄像头权限
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                        width: 320,
+                        height: 240,
+                        facingMode: 'user'
+                    },
+                    audio: false
+                });
+
+                // 绑定流到 video 标签
+                videoElement.srcObject = stream;
+
+                // 监听视频加载完成
+                videoElement.onloadedmetadata = () => {
+                    videoElement.play().then(() => {
+                        hideLoader(); // 成功播放，隐藏加载层
+                        detectLoop(); // 启动识别循环
+                    }).catch(e => {
+                        showCameraError("视频自动播放被阻止，请点击屏幕");
+                    });
+                };
+
+            } catch (err) {
+                console.error(err);
+                let msg = "无法访问摄像头";
+                if (err.name === 'NotAllowedError') msg = "您拒绝了摄像头权限";
+                if (err.name === 'NotFoundError') msg = "未找到摄像头设备";
+                showCameraError(`${msg}<br><small>${err.message}</small>`);
+            }
+        }
+
+        function hideLoader() {
+            const loader = document.getElementById('loader');
+            loader.style.opacity = '0';
+            setTimeout(() => loader.style.display = 'none', 500);
+        }
+        
+        function showCameraError(msg) {
+            const loader = document.getElementById('loader');
+            loader.innerHTML = `<div style='color:#ff4444;text-align:center'>${msg}</div>`;
+        }
+
+        // 执行启动
+        startCamera();
+
+        // --- 修改结束 ---
+
+        // --- 5. UI 面板 (Lil-gui) ---
+        const params = {
+            shape: 'Heart',
+            color: '#00ffff',
+            particleSize: 0.15,
+            autoRotate: true
+        };
+
+        const gui = new GUI({ title: '控制面板' });
+        
+        gui.add(params, 'shape', ['Heart', 'Saturn', 'Flower', 'Buddha', 'Fireworks']).name('模型形状').onChange(val => {
+            const key = val.toLowerCase();
+            if(Shapes[key]) Shapes[key]();
+        });
+
+        gui.addColor(params, 'color').name('粒子颜色').onChange(val => {
+            material.color.set(val);
+        });
+
+        gui.add(params, 'particleSize', 0.01, 0.5).name('粒子大小').onChange(val => {
+            material.size = val;
+        });
+        
+        gui.add(params, 'autoRotate').name('自动旋转').onChange(val => {
+            controls.autoRotate = val;
+        });
+
+        // 全屏逻辑
+        document.getElementById('fs-btn').addEventListener('click', () => {
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen();
+            } else {
+                if (document.exitFullscreen) document.exitFullscreen();
+            }
+        });
+
+        // --- 6. 渲染循环 ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const delta = clock.getDelta();
+            
+            // 平滑手势数据 (Lerp)
+            smoothedDistance += (handDistance - smoothedDistance) * 0.1;
+
+            controls.update();
+
+            // 粒子动画核心：Morphing + 手势缩放
+            const positionsArr = particleSystem.geometry.attributes.position.array;
+            
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                
+                // 1. 获取目标形状的原始坐标
+                const tx = targetPositions[i3];
+                const ty = targetPositions[i3+1];
+                const tz = targetPositions[i3+2];
+
+                // 2. 应用手势缩放 (Base Scale + Hand Interaction)
+                // 基础scale为1，加上手势带来的变化。如果手合拢(val接近0)，模型变小；张开变大
+                // 我们设置一个最小尺寸0.2，避免完全消失
+                const interactionScale = 0.5 + smoothedDistance; 
+
+                // 3. 还可以加入"扩散/爆炸"效果 (Diffusion)
+                // 如果手张得特别大，加入随机抖动
+                let diffusion = 0;
+                if (smoothedDistance > 1.8) {
+                    diffusion = (Math.random() - 0.5) * 0.5;
+                }
+
+                // 4. 更新当前位置 (向目标位置插值移动)
+                // 使用简单的线性插值 (Lerp) 实现平滑过渡
+                const speed = 4.0 * delta; // 移动速度
+                
+                positionsArr[i3] += ((tx * interactionScale) - positionsArr[i3] + diffusion) * speed;
+                positionsArr[i3+1] += ((ty * interactionScale) - positionsArr[i3+1] + diffusion) * speed;
+                positionsArr[i3+2] += ((tz * interactionScale) - positionsArr[i3+2] + diffusion) * speed;
+            }
+
+            particleSystem.geometry.attributes.position.needsUpdate = true;
+            
+            // 粒子颜色动态微调 (可选：根据距离改变亮度)
+            // material.opacity = 0.5 + (smoothedDistance * 0.2);
+
+            renderer.render(scene, camera);
+        }
+
+        // 窗口大小调整适配
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>
